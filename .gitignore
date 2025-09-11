@@ -1,0 +1,52 @@
+# ---- Python 기본 ----
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+.env
+.venv/
+venv/
+pip-wheel-metadata/
+.cache/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# ---- IDE/툴 ----
+.vscode/
+.idea/
+.DS_Store
+
+# ---- 데이터/로그 ----
+data/
+datasets/
+outputs/
+logs/
+wandb/
+tensorboard/
+*.log
+*.tmp
+
+# ---- 모델/체크포인트(대형 파일) ----
+checkpoints/
+weights/
+*.pt
+*.pth
+*.onnx
+*.tflite
+*.npz
+*.bin
+*.pth.tar
+
+# ---- PTQ/캐시/산출물 ----
+calibration/
+*.calib
+*.quant
+*.jsonl
+
+# ---- 패키징 산출물 ----
+*.whl

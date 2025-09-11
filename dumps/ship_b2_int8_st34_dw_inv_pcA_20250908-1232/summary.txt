@@ -1,0 +1,8 @@
+targets=14
+includes=['.main.depth_conv.conv', '.main.inverted_conv.conv']
+excludes=['.main.point_conv.conv', 'context_module.main.qkv', 'context_module.main.proj']
+w_bits=8, a_bits=8, w_per_tensor=0, a_per_tensor=0
+skipped:
+  backbone.stages.3.op_list.3.local_module.main.depth_conv.conv	spread=9.03
+  backbone.stages.3.op_list.4.local_module.main.depth_conv.conv	spread=8.42
+  backbone.stages.3.op_list.6.local_module.main.depth_conv.conv	spread=9.58

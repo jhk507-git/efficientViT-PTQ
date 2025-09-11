@@ -1,0 +1,300 @@
+import os, argparse, glob, numpy as np
+from pathlib import Path
+import torch, torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
+from PIL import Image
+
+from models.efficientvit_loader import load_efficientvit_seg
+from quant.trio_algos import (
+    find_target_convs, apply_dw_channel_migration,
+    compute_pw2_shift_bias, install_pw2_shift, CalibStat, move_stats_to_modules
+)
+
+# ------------------------
+# ADE20K simple val dataset
+# ------------------------
+IMNET_MEAN = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32)
+IMNET_STD  = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32)
+
+def _pil_to_tensor(img: Image.Image) -> torch.Tensor:
+    arr = np.array(img, dtype=np.float32) / 255.0  # HWC, 0..1
+    t = torch.from_numpy(arr).permute(2, 0, 1)     # CHW
+    return t
+
+def _normalize_img(x: torch.Tensor) -> torch.Tensor:
+    return (x - IMNET_MEAN.view(3,1,1)) / IMNET_STD.view(3,1,1)
+
+class ADE20KValDataset(Dataset):
+    def __init__(self, root: str, img_size: int):
+        self.root = Path(root)
+        self.img_size = img_size
+        img_dir = self.root / "images" / "validation"
+        # 재귀 탐색: ADE20K 폴더 구조 유지
+        self.imgs = sorted(glob.glob(str(img_dir / "**" / "*.jpg"), recursive=True))
+        if not self.imgs:
+            raise FileNotFoundError(f"No images found under {img_dir}")
+        self.ann_dir = self.root / "annotations" / "validation"
+
+    def __len__(self):
+        return len(self.imgs)
+
+    def __getitem__(self, idx):
+        ip = Path(self.imgs[idx])
+        # 라벨 경로: 이미지와 동일한 상대경로/파일명(.png)
+        rel = ip.relative_to(self.root / "images" / "validation")
+        lp = self.ann_dir / rel.with_suffix(".png")
+
+        img = Image.open(ip).convert("RGB").resize((self.img_size, self.img_size), Image.BILINEAR)
+        lab = Image.open(lp)                .resize((self.img_size, self.img_size), Image.NEAREST)
+
+        img_t = _normalize_img(_pil_to_tensor(img))               # (3,H,W), float
+        lab_t = torch.from_numpy(np.array(lab, dtype=np.int64))   # (H,W), int64 (팔레트 인덱스)
+
+        return img_t, lab_t
+
+def build_ade20k_valset(root: str, img_size: int) -> ADE20KValDataset:
+    return ADE20KValDataset(root, img_size)
+
+# -------------
+# fast confusion
+# -------------
+def _fast_hist(pred, label, n):
+    k = (label >= 0) & (label < n)
+    return torch.bincount(
+        (label[k] * n + pred[k]).to(torch.int64),
+        minlength=n*n
+    ).reshape(n, n)
+
+# ------------------------
+# Evaluation (mIoU, pixAcc)
+# ------------------------
+@torch.no_grad()
+def evaluate(model, loader, num_classes=150, device='cuda'):
+    model.eval()
+    conf = torch.zeros((num_classes, num_classes), dtype=torch.int64, device=device)
+    for imgs, labs in loader:
+        imgs = imgs.to(device, non_blocking=True)
+        labs = labs.to(device, non_blocking=True)
+
+        # 라벨 매핑: ADE20K {0: background/ignore, 1..150: classes}
+        labs = labs.clone()
+        labs[labs==0] = 255
+        m = (labs != 255)
+        labs[m] = labs[m] - 1
+
+        logits = model(imgs)  # [N,C,h,w]
+        logits = F.interpolate(logits, size=labs.shape[-2:], mode='bilinear', align_corners=False)
+        preds = logits.argmax(dim=1)
+
+        for p, l in zip(preds, labs):
+            mask = (l >= 0) & (l < num_classes)
+            conf += _fast_hist(p[mask].flatten(), l[mask].flatten(), num_classes)
+
+    iu = torch.diag(conf).float() / (conf.sum(1) + conf.sum(0) - torch.diag(conf)).clamp(min=1)
+    miou = iu.mean().item() * 100.0
+    pixacc = (torch.diag(conf).sum().float() / conf.sum().clamp(min=1)).item() * 100.0
+    return miou, pixacc
+
+def align_stats_devices(lst, stats):
+    import torch
+    for name, mod in lst:
+        # 모듈 파라미터가 존재하면 그 디바이스로 정렬
+        dev = next((p.device for p in mod.parameters() if p is not None), torch.device('cpu'))
+        st = stats.get(name, None)
+        if st is None:
+            continue
+        for a in ("min","max","sum","sqsum"):
+            if hasattr(st, a):
+                t = getattr(st, a)
+                if hasattr(t, "to"):
+                    getattr(st, a).to(dev)
+
+# -------- BN folding & migration (local) --------
+def fold_conv_bn_inplace(conv: torch.nn.Conv2d, bn: torch.nn.BatchNorm2d):
+    with torch.no_grad():
+        w = conv.weight
+        b = conv.bias
+        if b is None:
+            b = torch.zeros(w.size(0), device=w.device, dtype=w.dtype)
+
+        gamma = bn.weight
+        beta  = bn.bias
+        mean  = bn.running_mean
+        var   = bn.running_var
+        eps   = bn.eps
+
+        invstd = torch.rsqrt(var + eps)
+        # W' = W * (gamma*invstd)
+        w.mul_( (gamma*invstd).view(-1,1,1,1) )
+        # b' = (b - mean) * (gamma*invstd) + beta
+        b = (b - mean) * invstd * gamma + beta
+
+        # bias 파라미터로 다시 심기
+        if conv.bias is None:
+            conv.bias = torch.nn.Parameter(b)
+        else:
+            conv.bias.copy_(b)
+
+    # BN 제거
+    bn.weight.data.fill_(1.)
+    bn.bias.data.fill_(0.)
+    bn.running_mean.zero_()
+    bn.running_var.fill_(1.)
+    return
+
+def fold_all_bn(model: torch.nn.Module) -> int:
+    """efficientvit ConvLayer 패턴(conv/norm/act)을 찾아 접기"""
+    cnt = 0
+    for mod in model.modules():
+        conv = getattr(mod, "conv", None)
+        bn   = getattr(mod, "norm", None)
+        if isinstance(conv, torch.nn.Conv2d) and isinstance(bn, torch.nn.BatchNorm2d):
+            fold_conv_bn_inplace(conv, bn)
+            # 이후 계산 그래프상 BN 효과 제거(러닝스탯 1/0으로)
+            cnt += 1
+    return cnt
+
+def apply_dw_channel_migration_v2(pairs, stats, s_min=1e-5, s_max=1e3):
+    """pairs: [((dw_name,dw_conv),(pw2_name,pw2_conv)), ...]
+       stats[dw_name].absmax : [C] per-channel"""
+    import torch
+    with torch.no_grad():
+        for (dw_name, dw), (pw_name, pw) in pairs:
+            st = stats.get(dw_name, None)
+            if st is None or not hasattr(st, "absmax"):
+                continue
+            # s := absmax (channel)
+            s = st.absmax.detach().clone()
+            # 디바이스/형 맞추기
+            s = s.to(dw.weight.device, dtype=dw.weight.dtype)
+            # 비정상값 방지
+            s.clamp_(min=s_min, max=s_max)
+
+            # DW는 1/s 로 축소 → PW2는 s 로 확대 (보상)
+            scale_dw = (1.0 / s).view(-1,1,1,1)
+            scale_pw = (s).view(1,-1,1,1)
+
+            # 안전 확인
+            if dw.weight.shape[0] != s.numel():
+                # depthwise conv면 out_ch==in_ch==groups
+                # 혹시 ConvLayer 래핑의 내부 conv 접근 필요시 대비
+                continue
+            if pw.weight.shape[1] != s.numel():
+                # PW2의 in_ch와 일치해야 함
+                continue
+
+            dw.weight.mul_(scale_dw)
+            pw.weight.mul_(scale_pw)
+    return
+
+def main():
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", default="b2")
+    ap.add_argument("--ckpt", required=True)
+    ap.add_argument("--ade20k-root", required=True)
+    ap.add_argument("--calib-list", required=True)   # 사용은 안 하지만 인터페이스 유지
+    ap.add_argument("--limit-calib", type=int, default=200)
+    ap.add_argument("--img-size", type=int, default=512)
+    ap.add_argument("--batch-size", type=int, default=2)
+    ap.add_argument("--limit", type=int, default=50)
+    ap.add_argument("--gpu", type=int, default=0)
+    ap.add_argument("--stages", default="2,3,4")
+    ap.add_argument("--num-workers", type=int, default=4)
+    args = ap.parse_args()
+
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(args.gpu)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    model = load_efficientvit_seg(args.model, args.ckpt, device=device)
+    model.eval()
+
+    # ---- fold Conv+BN before Trio transforms ----
+    n_fused = fold_all_bn(model)
+    print(f"[TRIO] BN-folded pairs: {n_fused}")
+
+
+    # 데이터셋/로더
+    valset = build_ade20k_valset(args.ade20k_root, args.img_size)
+    # 평가는 전체를 돌되, limit만큼만 샘플 집계 (간단히 sampler로 자르지 않고 루프에서 카운트)
+    valloader = DataLoader(valset, batch_size=args.batch_size, shuffle=False,
+                           num_workers=args.num_workers, pin_memory=True)
+
+    # ---- Trio-ViT 핵심 캘리브레이션 ----
+    allow_stages = tuple(int(s) for s in args.stages.split(",") if s)
+    dw_list, pw2_list, name2mod, pairs = find_target_convs(model, allow_stages=allow_stages)
+    print(f"[TRIO] pairs={len(pairs)}  dw={len(dw_list)}  pw2={len(pw2_list)}")
+
+    # 각 conv의 입력 통계 수집을 위한 pre-hook 설치
+    stats = {}
+    hooks = []
+    for name, m in (dw_list + pw2_list):
+        st = CalibStat(m.in_channels)
+        stats[name] = st
+        def make_pre(st_ref: CalibStat):
+            def _pre(module, inp):
+                x = inp[0].detach()
+                if x.dim()==4:
+                    st_ref.update(x.to(getattr(st_ref, 'max').device))
+                return None
+            return _pre
+        hooks.append(name2mod[name].register_forward_pre_hook(make_pre(st)))
+
+    # 캘리브레이션 포워드(lim 만큼)
+    seen = 0
+    with torch.inference_mode():
+        for imgs, _ in valloader:
+            imgs = imgs.to(device, non_blocking=True)
+            _ = model(imgs)
+            seen += imgs.size(0)
+            if seen >= args.limit_calib:
+                break
+
+    for h in hooks: h.remove()
+
+    # A) DW migration (W_i <- W_i * M_i)
+    align_stats_devices(dw_list + pw2_list, stats)
+    align_stats_devices(dw_list + pw2_list, stats)
+    apply_dw_channel_migration_v2(pairs, stats)
+
+    # B) PW2 shifting (bias 보정 + 입력에서 c_i 빼기 hook)
+    pw2_info = compute_pw2_shift_bias(pw2_list, stats)
+    install_pw2_shift(model, pw2_info, name2mod)
+
+    # ---- 평가 (limit 샘플만 집계) ----
+    # 간단하게 DataLoader를 그대로 쓰되, evaluate 내부에서 limit 적용
+    # -> 여기서는 evaluate 루프를 약간 변형
+    model.eval()
+    conf = torch.zeros((150, 150), dtype=torch.int64, device=device)
+    counted = 0
+    with torch.inference_mode():
+        for imgs, labs in valloader:
+            imgs = imgs.to(device, non_blocking=True)
+            labs = labs.to(device, non_blocking=True)
+
+            labs = labs.clone()
+            labs[labs==0] = 255
+            m = (labs != 255)
+            labs[m] = labs[m] - 1
+
+            logits = model(imgs)
+            logits = F.interpolate(logits, size=labs.shape[-2:], mode='bilinear', align_corners=False)
+            preds = logits.argmax(dim=1)
+
+            for p, l in zip(preds, labs):
+                mask = (l >= 0) & (l < 150)
+                conf += _fast_hist(p[mask].flatten(), l[mask].flatten(), 150).to(conf.device).to(conf.device)
+                counted += 1
+                if counted >= args.limit:
+                    break
+            if counted >= args.limit:
+                break
+
+    iu = torch.diag(conf).float() / (conf.sum(1) + conf.sum(0) - torch.diag(conf)).clamp(min=1)
+    miou = iu.mean().item() * 100.0
+    pixacc = (torch.diag(conf).sum().float() / conf.sum().clamp(min=1)).item() * 100.0
+    print(f"[TRIO-PTQ] ADE20K mIoU={miou:.2f}%  pixAcc={pixacc:.2f}%  (limit={args.limit}, calib={args.limit_calib}, stages={args.stages})")
+
+if __name__ == "__main__":
+    main()

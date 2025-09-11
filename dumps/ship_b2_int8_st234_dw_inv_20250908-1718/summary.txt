@@ -1,0 +1,4 @@
+targets=0
+includes=['.main.depth_conv.conv', '.main.inverted_conv.conv']
+excludes=['.main.point_conv.conv', 'context_module.main.qkv', 'context_module.main.proj']
+w_bits=8, a_bits=8, w_per_tensor=0, a_per_tensor=1
